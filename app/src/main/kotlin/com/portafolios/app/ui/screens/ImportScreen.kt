@@ -21,6 +21,8 @@ import com.portafolios.app.AppContainer
 import com.portafolios.app.data.ImportEntity
 import com.portafolios.app.ui.BackTopBar
 import com.portafolios.core.importer.ImportPreview
+import com.portafolios.core.importer.ImportSelection
+import com.portafolios.core.importer.PositionStatus
 import com.portafolios.core.importer.StatementFile
 import com.portafolios.core.importer.StatementImporter
 import com.portafolios.core.model.Broker
@@ -54,6 +56,15 @@ class ImportViewModel(private val c: AppContainer, private val portfolioId: Long
             (r.transaction.instrumentKey ?: "") !in ex && (from == null || !r.transaction.date.isBefore(from))
         })
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    /** What the portfolio already holds, to tell which of the file's positions stay open. */
+    private val existing = c.portfolios.transactionsByPortfolio().map { it[portfolioId].orEmpty() }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    /** Instruments of the file whose position stays open / ends closed once imported. */
+    val positionStatus: StateFlow<PositionStatus?> = combine(preview, existing) { p, ex ->
+        p?.takeIf { it.error == null }?.let { ImportSelection.positionStatus(it, ex) }
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     fun toggle(key: String) { excluded.value = if (key in excluded.value) excluded.value - key else excluded.value + key }
     fun selectOnly(keys: Set<String>) { excluded.value = (preview.value?.rows?.map { it.transaction.instrumentKey ?: "" }?.toSet() ?: emptySet()) - keys }
@@ -137,6 +148,7 @@ fun ImportScreen(c: AppContainer, portfolioId: Long, onBack: () -> Unit) {
     val fullPreview by vm.preview.collectAsStateWithLifecycle()
     val excluded by vm.excluded.collectAsStateWithLifecycle()
     val fromDate by vm.fromDate.collectAsStateWithLifecycle()
+    val status by vm.positionStatus.collectAsStateWithLifecycle()
     val fileName by vm.fileName.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val result by vm.result.collectAsStateWithLifecycle()
@@ -169,7 +181,7 @@ fun ImportScreen(c: AppContainer, portfolioId: Long, onBack: () -> Unit) {
             if (busy) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
             result?.let { item { Card { Text(it, Modifier.padding(12.dp)) } } }
             fullPreview?.takeIf { it.error == null && it.rows.isNotEmpty() }?.let { full ->
-                item { ImportFilters(full, excluded, fromDate, vm::toggle, vm::selectOnly) { vm.fromDate.value = it } }
+                item { ImportFilters(full, status, excluded, fromDate, vm::toggle, vm::selectOnly) { vm.fromDate.value = it } }
             }
             preview?.let { p -> previewItems(p, fileName.orEmpty(), onConfirm = { vm.confirm() }, onUseBroker = { vm.selectBroker(it) }) }
             if (history.isNotEmpty()) {
@@ -242,27 +254,70 @@ private fun HistoryRow(h: ImportEntity, onUndo: () -> Unit) {
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 private fun ImportFilters(
-    full: ImportPreview, excluded: Set<String>, fromDate: java.time.LocalDate?,
+    full: ImportPreview, status: PositionStatus?, excluded: Set<String>, fromDate: java.time.LocalDate?,
     onToggle: (String) -> Unit, onOnly: (Set<String>) -> Unit, onFrom: (java.time.LocalDate?) -> Unit,
 ) {
     val counts = full.rows.groupingBy { it.transaction.instrumentKey ?: "" }.eachCount().toSortedMap(compareBy<String> { it.isEmpty() }.thenBy { it })
+    val open = status?.open.orEmpty()
+    val closed = status?.closed.orEmpty()
+    val selected = counts.keys - excluded
     val today = java.time.LocalDate.now()
     var dateText by remember { mutableStateOf("") }
+    var query by remember { mutableStateOf("") }
+    val q = query.trim().uppercase()
+    fun matches(key: String) = q.isEmpty() || (if (key.isEmpty()) "INGRESOS COMISIONES" else key).contains(q)
     Card {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("¿Qué quieres importar a este portafolio?", style = MaterialTheme.typography.titleSmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = { onOnly(counts.keys) }) { Text("Todos") }
-                TextButton(onClick = { onOnly(emptySet()) }) { Text("Ninguno") }
-            }
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                counts.forEach { (key, n) ->
+                FilterChip(
+                    selected = excluded.isEmpty(), onClick = { onOnly(counts.keys) },
+                    label = { Text("Todo (${counts.size})") },
+                )
+                if (status != null) {
                     FilterChip(
-                        selected = key !in excluded, onClick = { onToggle(key) },
-                        label = { Text(if (key.isEmpty()) "Ingresos, comisiones… ($n)" else "$key ($n)") },
+                        selected = open.isNotEmpty() && selected == open, onClick = { onOnly(open) }, enabled = open.isNotEmpty(),
+                        label = { Text("Posiciones abiertas (${open.size})") },
+                    )
+                    FilterChip(
+                        selected = closed.isNotEmpty() && selected == closed, onClick = { onOnly(closed) }, enabled = closed.isNotEmpty(),
+                        label = { Text("Posiciones cerradas (${closed.size})") },
                     )
                 }
+                TextButton(onClick = { onOnly(emptySet()) }) { Text("Ninguno") }
             }
+            Text(
+                "${selected.size} de ${counts.size} seleccionados. Toca cada valor para añadirlo o quitarlo.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+            OutlinedTextField(
+                query, { query = it },
+                label = { Text("Buscar valor") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                trailingIcon = { if (query.isNotEmpty()) TextButton(onClick = { query = "" }) { Text("Borrar") } },
+            )
+            @Composable
+            fun Group(title: String, keys: List<String>) {
+                val shown = keys.filter(::matches)
+                if (shown.isEmpty()) return
+                Text(title, style = MaterialTheme.typography.labelLarge)
+                androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    shown.forEach { key ->
+                        val n = counts[key] ?: 0
+                        FilterChip(
+                            selected = key !in excluded, onClick = { onToggle(key) },
+                            label = { Text(if (key.isEmpty()) "Ingresos, comisiones… ($n)" else "$key ($n)") },
+                        )
+                    }
+                }
+            }
+            if (status != null) {
+                Group("Posiciones abiertas", counts.keys.filter { it in open })
+                Group("Posiciones cerradas", counts.keys.filter { it in closed })
+                Group("Otros movimientos", counts.keys.filter { it.isEmpty() })
+            } else {
+                Group("Valores", counts.keys.toList())
+            }
+            if (counts.keys.none(::matches)) Text("Ningún valor coincide con \"$query\"", style = MaterialTheme.typography.bodySmall)
             Text("Desde", style = MaterialTheme.typography.titleSmall)
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 FilterChip(selected = fromDate == null, onClick = { onFrom(null); dateText = "" }, label = { Text("Todo el historial") })
